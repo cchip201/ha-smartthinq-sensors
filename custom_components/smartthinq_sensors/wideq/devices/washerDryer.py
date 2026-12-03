@@ -7,17 +7,26 @@ from copy import deepcopy
 from enum import IntEnum
 import json
 import logging
+import time
+from typing import Callable
 
 from ..backports.functools import cached_property
 from ..const import StateOptions, WashDeviceFeatures
 from ..core_async import ClientAsync
-from ..core_exceptions import InvalidDeviceStatus
+from ..core_exceptions import (
+    InvalidDeviceStatus,
+    MonitorRefreshError,
+    MonitorUnavailableError,
+    NotConnectedError,
+)
 from ..device import Device, DeviceStatus
 from ..device_info import DeviceInfo, DeviceType
 
 STATE_WM_POWER_OFF = "STATE_POWER_OFF"
 STATE_WM_INITIAL = "STATE_INITIAL"
 STATE_WM_PAUSE = "STATE_PAUSE"
+_STARTING_RUN_STATE = "Starting…"
+_STARTING_HOLD_SECONDS = 15.0
 STATE_WM_END = ["STATE_END", "STATE_COMPLETE"]
 STATE_WM_ERROR_OFF = "OFF"
 STATE_WM_ERROR_NO_ERROR = [
@@ -83,6 +92,7 @@ class CourseType(IntEnum):
     COURSE = 0
     SMARTCOURSE = 1
     OPCOURSE = 2
+    DOWNLOADEDCOURSE = 3
 
 
 _COURSE_KEYS = {
@@ -92,9 +102,53 @@ _COURSE_KEYS = {
         ["SmartCourse"],
         ["smartCourseType", "downloadedCourseType"],
     ],
+    CourseType.DOWNLOADEDCOURSE: [
+        ["SmartCourse"],
+        ["downloadedCourseType", "smartCourseType"],
+    ],
 }
 _COURSE_TYPE = "courseType"
 _CURRENT_COURSE = "Current course"
+_DOWNLOAD_DEFAULT_LABEL = "Downloaded"
+_DOWNLOAD_SLOT_SENTINEL = "__SMARTCOURSE_SLOT__"
+_DOWNLOAD_SKIP_KEYS = {
+    "Course",
+    "APCourse",
+    "ApCourse",
+    "SmartCourse",
+    "smartCourse",
+    "OpCourse",
+}
+_OPTION_NOT_SELECTED = "Not Selected"
+_OPTION_SWITCH_KEYS = {"freshCare", "wrinkleCare"}
+_OPTION_LABEL_FALLBACKS = {
+    "@WM_TERM_NO_SELECT_W": _OPTION_NOT_SELECTED,
+    "@WM_MP_FATIU21019_OPTION_TEMP_TAP_COLD_W": "Tap Cold",
+    "@WM_MP_FATIU21019_OPTION_TEMP_COLD_W": "Cold",
+    "@WM_MP_FATIU21019_OPTION_TEMP_WARM_W": "Warm",
+    "@WM_MP_FATIU21019_OPTION_TEMP_HOT_W": "Hot",
+    "@WM_MP_FATIU21019_OPTION_TEMP_EXTRA_HOT_W": "Extra Hot",
+    "@WM_MP_FATIU21019_OPTION_SPIN_NO_SPIN_W": "No Spin",
+    "@WM_MP_FATIU21019_OPTION_SPIN_LOW_W": "Low",
+    "@WM_MP_FATIU21019_OPTION_SPIN_MEDIUM_W": "Medium",
+    "@WM_MP_FATIU21019_OPTION_SPIN_HIGH_W": "High",
+    "@WM_MP_FATIU21019_OPTION_SPIN_EXTRA_HIGH_W": "Extra High",
+    "@WM_MP_FATIU21019_OPTION_SOIL_LIGHT_W": "Light",
+    "@WM_MP_FATIU21019_OPTION_SOIL_LIGHT_NORMAL_W": "Light/Normal",
+    "@WM_MP_FATIU21019_OPTION_SOIL_NORMAL_W": "Normal",
+    "@WM_MP_FATIU21019_OPTION_SOIL_NORMAL_HEAVY_W": "Normal/Heavy",
+    "@WM_MP_FATIU21019_OPTION_SOIL_HEAVY_W": "Heavy",
+    "@WM_DRY27_DRY_LEVEL_DAMP_W": "Damp",
+    "@WM_DRY27_DRY_LEVEL_LESS_W": "Less",
+    "@WM_DRY27_DRY_LEVEL_NORMAL_W": "Normal",
+    "@WM_DRY27_DRY_LEVEL_MORE_W": "More",
+    "@WM_DRY27_DRY_LEVEL_VERY_W": "Very",
+    "@WM_DRY27_TEMP_ULTRA_LOW_W": "Low",
+    "@WM_DRY27_TEMP_LOW_W": "Med. Low",
+    "@WM_DRY27_TEMP_MEDIUM_W": "Medium",
+    "@WM_DRY27_TEMP_MID_HIGH_W": "Med. High",
+    "@WM_DRY27_TEMP_HIGH_W": "High",
+}
 
 
 class WMDevice(Device):
@@ -124,11 +178,17 @@ class WMDevice(Device):
         self._is_run_completed = False
         self._course_keys: dict[CourseType, str | None] | None = None
         self._course_infos: dict[str, str] | None = None
+        self._smartcourse_infos: dict[str, str] | None = None
         self._selected_course: str | None = None
+        self._downloaded_course_override: str | None = None
+        self._option_overrides: dict[str, str] = {}
+        self._option_maps: dict[str, dict[str, str]] = {}
         self._is_cycle_finishing = False
         self._stand_by = False
         self._remote_start_status: dict | None = None
         self._remote_start_pressed = False
+        self._starting_until: float = 0.0
+        self._starting_polls_seen: int = 0
         self._power_on_available: bool = None
         self._initial_bit_start: bool = False
 
@@ -158,6 +218,16 @@ class WMDevice(Device):
         return self._subkey_device
 
     @cached_property
+    def _download_panel_label(self) -> str:
+        """Return localized label for the Downloaded dial slot."""
+        if self.model_info:
+            if label_key := self.model_info.config_value("downloadPanelLabel"):
+                text = self.get_enum_text(label_key)
+                if text and text != label_key and not str(text).startswith("@"):
+                    return str(text)
+        return _DOWNLOAD_DEFAULT_LABEL
+
+    @cached_property
     def course_list(self) -> list:
         """Return a list of available course."""
         course_infos = self._get_course_infos()
@@ -165,8 +235,461 @@ class WMDevice(Device):
 
     @property
     def selected_course(self) -> str:
-        """Return current selected course."""
-        return self._selected_course or _CURRENT_COURSE
+        """Return staged course selection, or the active course on the machine when on."""
+        if self._selected_course and self._selected_course in self.course_list:
+            return self._selected_course
+        if self._status and self._status.is_on:
+            course_infos = self._get_course_infos()
+            n_key = self.get_course_key(CourseType.COURSE)
+            raw_course = (
+                str(self._status.as_dict.get(n_key))
+                if (n_key and self._status.as_dict)
+                else None
+            )
+            dl_ap_id = (
+                self.model_info.config_value("downloadCourseAPId")
+                if self.model_info
+                else None
+            ) or "DOWNLOAD"
+            if raw_course:
+                for name, cid in course_infos.items():
+                    if cid == raw_course:
+                        return name
+                if (
+                    raw_course == dl_ap_id
+                    and self._download_panel_label in self.course_list
+                ):
+                    return self._download_panel_label
+            smart_active = self._status.current_smartcourse
+            if (
+                smart_active
+                and smart_active != StateOptions.NONE
+                and self._download_panel_label in self.course_list
+            ):
+                return self._download_panel_label
+        return _CURRENT_COURSE
+
+    @property
+    def has_downloaded_courses(self) -> bool:
+        """Return True if device model defines downloadable SmartCourse entries."""
+        return bool(self._get_smartcourse_infos())
+
+    @cached_property
+    def downloaded_course_list(self) -> list[str]:
+        """Return list of downloadable SmartCourse display names."""
+        return list(self._get_smartcourse_infos().keys())
+
+    def _current_downloaded_course_id(self) -> str | None:
+        """Return the SmartCourse ID currently stored in the device's Downloaded slot."""
+        smart_map = self._get_smartcourse_infos()
+        valid_ids = set(smart_map.values())
+        if not valid_ids:
+            return None
+
+        data = self._status.as_dict if self._status else None
+        if data:
+            for ct in (CourseType.DOWNLOADEDCOURSE, CourseType.SMARTCOURSE):
+                ckey = self.get_course_key(ct)
+                if ckey and (val := data.get(ckey)) and str(val) in valid_ids:
+                    return str(val)
+
+        if self._downloaded_course_override in valid_ids:
+            return self._downloaded_course_override
+
+        if self.model_info:
+            default_sc = self.model_info.config_value("defaultSmartCourse")
+            if default_sc and str(default_sc) in valid_ids:
+                return str(default_sc)
+        return None
+
+    @property
+    def downloaded_course(self) -> str | None:
+        """Return display name of the SmartCourse currently stored in the Downloaded slot."""
+        smart_id = self._current_downloaded_course_id()
+        if not smart_id:
+            return None
+        for name, cid in self._get_smartcourse_infos().items():
+            if cid == smart_id:
+                return name
+        return None
+
+    @property
+    def is_dryer(self) -> bool:
+        """Return True if this WMDevice is a dryer."""
+        return self.device_info.type in [DeviceType.DRYER, DeviceType.TOWER_DRYER]
+
+    def _iter_all_course_defs(self) -> list[tuple[str, dict, CourseType]]:
+        """Return all Course and SmartCourse definitions from model_info."""
+        if not self.model_info:
+            return []
+        entries: list[tuple[str, dict, CourseType]] = []
+        for ct in (CourseType.COURSE, CourseType.SMARTCOURSE):
+            ckey = self.get_course_key(ct)
+            if not ckey:
+                continue
+            ref_vals = self.model_info.reference_values(ckey) or {}
+            for cid, cinfo in ref_vals.items():
+                if isinstance(cinfo, dict):
+                    entries.append((cid, cinfo, ct))
+        return entries
+
+    def has_option_control(
+        self, option_key: str, *, dryer_only: bool | None = None
+    ) -> bool:
+        """Return True if model defines a pre-start selectable control for option_key."""
+        if dryer_only is not None and self.is_dryer != dryer_only:
+            return False
+        if not self.model_info or not self.model_info.is_info_v2:
+            return False
+        key = self.getkey(option_key)
+        if not self.model_info.value_exist(key) or not self.model_info.is_enum_type(
+            key
+        ):
+            return False
+        for _, cinfo, _ in self._iter_all_course_defs():
+            for fn in cinfo.get("function", []):
+                if fn.get("value") in (option_key, key) and fn.get("selectable"):
+                    return True
+        return False
+
+    def _format_option_label(
+        self, option_key: str, raw_key: str, raw_label: str
+    ) -> str:
+        """Format an LG enum option label into a clean display string."""
+        if (
+            raw_label == "@WM_TERM_NO_SELECT_W"
+            or raw_key.startswith("NO_")
+            or (option_key == "timeDry" and raw_key.endswith("_OFF"))
+        ):
+            return _OPTION_NOT_SELECTED
+        text = self.get_enum_text(raw_label)
+        if not text or str(text) == raw_label or str(text).startswith("@"):
+            text = _OPTION_LABEL_FALLBACKS.get(str(raw_label), str(text or raw_key))
+        text_str = str(text)
+        if text_str.startswith("@"):
+            stem = text_str.lstrip("@")
+            if stem.endswith("_W"):
+                stem = stem[:-2]
+            for marker in (
+                "_OPTION_TEMP_",
+                "_OPTION_SPIN_",
+                "_OPTION_SOIL_",
+                "_DRY_LEVEL_",
+                "_TEMP_",
+            ):
+                if marker in stem:
+                    stem = stem.split(marker, 1)[1]
+                    break
+            text_str = stem.replace("_", " ").title()
+        if option_key == "timeDry" and text_str.isdigit():
+            return f"{text_str} min"
+        return text_str
+
+    def get_option_map(self, option_key: str) -> dict[str, str]:
+        """Return ordered {display_label: raw_enum_key} for a selectable option."""
+        if option_key in self._option_maps:
+            return self._option_maps[option_key]
+        if not self.model_info or not self.model_info.is_info_v2:
+            return {}
+        key = self.getkey(option_key)
+        if not self.model_info.value_exist(key) or not self.model_info.is_enum_type(
+            key
+        ):
+            return {}
+
+        used_raw: set[str] = set()
+        selectable_raw: set[str] = set()
+        for _, cinfo, _ in self._iter_all_course_defs():
+            for fn in cinfo.get("function", []):
+                if fn.get("value") not in (option_key, key):
+                    continue
+                if fn.get("default") is not None:
+                    used_raw.add(str(fn["default"]))
+                for sel in fn.get("selectable") or []:
+                    s_str = str(sel)
+                    used_raw.add(s_str)
+                    selectable_raw.add(s_str)
+
+        val_options = self.model_info.value(key).options
+        result: dict[str, str] = {}
+        for raw_k, raw_lbl in val_options.items():
+            is_no_select = (
+                raw_lbl == "@WM_TERM_NO_SELECT_W"
+                or raw_k.startswith("NO_")
+                or (option_key == "timeDry" and raw_k.endswith("_OFF"))
+            )
+            if not is_no_select and raw_k not in used_raw:
+                continue
+            label = self._format_option_label(option_key, raw_k, raw_lbl)
+            if label in result:
+                prev_raw = result[label]
+                if prev_raw not in selectable_raw and raw_k in selectable_raw:
+                    result[label] = raw_k
+                continue
+            result[label] = raw_k
+
+        self._option_maps[option_key] = result
+        return result
+
+    def get_option_list(self, option_key: str) -> list[str]:
+        """Return ordered option display labels for HA select entity."""
+        return list(self.get_option_map(option_key).keys())
+
+    def _resolve_target_course_info(
+        self, *, fallback_default: bool = False
+    ) -> tuple[str | None, str | None, dict | None]:
+        """Return (display_name, course_id, course_info) for staged or active course."""
+        if not self.model_info:
+            return (None, None, None)
+        n_course_key = self.get_course_key(CourseType.COURSE)
+        s_course_key = self.get_course_key(CourseType.SMARTCOURSE)
+        dl_ap_id = self.model_info.config_value("downloadCourseAPId") or "DOWNLOAD"
+        course_infos = self._get_course_infos()
+
+        if self._selected_course and self._selected_course in course_infos:
+            cid = course_infos[self._selected_course]
+            if cid in (dl_ap_id, _DOWNLOAD_SLOT_SENTINEL) and s_course_key:
+                smart_id = self._current_downloaded_course_id()
+                sc_info = (
+                    self._get_course_details(s_course_key, smart_id)
+                    if smart_id
+                    else None
+                )
+                if sc_info:
+                    return (
+                        self.downloaded_course or self._selected_course,
+                        smart_id,
+                        sc_info,
+                    )
+            cinfo = (
+                self._get_course_details(n_course_key, cid) if n_course_key else None
+            )
+            return (self._selected_course, cid, cinfo)
+
+        data = self._status.as_dict if self._status else None
+        if data:
+            for ckey in (n_course_key, s_course_key):
+                if not ckey:
+                    continue
+                raw_id = str(data.get(ckey))
+                if ckey == n_course_key and raw_id == dl_ap_id and s_course_key:
+                    smart_id = self._current_downloaded_course_id()
+                    if smart_id and (
+                        sc_info := self._get_course_details(s_course_key, smart_id)
+                    ):
+                        return (
+                            self.downloaded_course or self._download_panel_label,
+                            smart_id,
+                            sc_info,
+                        )
+                if cinfo := self._get_course_details(ckey, raw_id):
+                    disp = next(
+                        (nm for nm, val in course_infos.items() if val == raw_id),
+                        raw_id,
+                    )
+                    return (disp, raw_id, cinfo)
+
+        if fallback_default and n_course_key:
+            def_cid = self.model_info.config_value(
+                f"default{self._getcmdkey('Course')}"
+            )
+            if def_cid and (cinfo := self._get_course_details(n_course_key, def_cid)):
+                disp = next(
+                    (nm for nm, val in course_infos.items() if val == def_cid),
+                    str(def_cid),
+                )
+                return (disp, str(def_cid), cinfo)
+
+        return (None, None, None)
+
+    @staticmethod
+    def _course_func_entry(course_info: dict | None, option_key: str) -> dict | None:
+        """Return matching function dict for option_key inside course_info."""
+        if not course_info:
+            return None
+        for fn in course_info.get("function", []):
+            if fn.get("value") == option_key:
+                return fn
+        return None
+
+    def get_option_value(self, option_key: str) -> str | None:
+        """Return staged, selected-course default, or live display option."""
+        opt_map = self.get_option_map(option_key)
+        if not opt_map:
+            return None
+        rev_map = {raw_k: lbl for lbl, raw_k in opt_map.items()}
+
+        if (override := self._option_overrides.get(option_key)) and override in rev_map:
+            return rev_map[override]
+
+        if self._selected_course:
+            _, _, cinfo = self._resolve_target_course_info()
+            fn = self._course_func_entry(cinfo, option_key)
+            if fn and (def_val := fn.get("default")) is not None:
+                if str(def_val) in rev_map:
+                    return rev_map[str(def_val)]
+            if _OPTION_NOT_SELECTED in opt_map:
+                return _OPTION_NOT_SELECTED
+
+        if self._status and self._status.as_dict:
+            raw_live = self._status.as_dict.get(self.getkey(option_key))
+            if raw_live is not None and str(raw_live) in rev_map:
+                return rev_map[str(raw_live)]
+
+        if _OPTION_NOT_SELECTED in opt_map:
+            return _OPTION_NOT_SELECTED
+        return None
+
+    def get_switch_option_value(self, option_key: str) -> bool:
+        """Return staged, selected-course default, or live boolean state for an enum switch option."""
+        if override := self._option_overrides.get(option_key):
+            return str(override).endswith("_ON")
+
+        if self._selected_course:
+            _, _, cinfo = self._resolve_target_course_info()
+            fn = self._course_func_entry(cinfo, option_key)
+            if fn and fn.get("default") is not None:
+                return str(fn["default"]).endswith("_ON")
+            return False
+
+        if self._status and self._status.as_dict:
+            raw_live = self._status.as_dict.get(self.getkey(option_key))
+            if raw_live is not None:
+                return str(raw_live).endswith("_ON")
+        return False
+
+    def _allowed_courses_for_option(self, option_key: str) -> list[str]:
+        """Return standard course display names that allow changing option_key."""
+        n_course_key = self.get_course_key(CourseType.COURSE)
+        if not n_course_key:
+            return []
+        allowed: list[str] = []
+        for disp, cid in self._get_course_infos().items():
+            cinfo = self._get_course_details(n_course_key, cid)
+            fn = self._course_func_entry(cinfo, option_key)
+            if fn and fn.get("selectable"):
+                allowed.append(disp)
+        return allowed
+
+    async def set_course_option(
+        self, option_key: str, display_value: str, friendly_label: str = "Option"
+    ) -> None:
+        """Stage a pre-start course option to be sent on the next Remote Start."""
+        if not await self._refresh_before_guard(lambda: self.select_course_enabled):
+            raise InvalidDeviceStatus(
+                f"{friendly_label} can only be changed before starting when Remote Start is on at the machine"
+            )
+        opt_map = self.get_option_map(option_key)
+        if display_value not in opt_map:
+            raise ValueError(f"Invalid {friendly_label}: {display_value}")
+
+        if display_value == _OPTION_NOT_SELECTED:
+            self._option_overrides.pop(option_key, None)
+            return
+
+        raw_val = opt_map[display_value]
+
+        if option_key == "timeDry":
+            _, _, cur_info = self._resolve_target_course_info(fallback_default=True)
+            cur_fn = self._course_func_entry(cur_info, "timeDry")
+            if not (cur_fn and cur_fn.get("selectable")):
+                td_courses = self._allowed_courses_for_option("timeDry")
+                if td_courses:
+                    self._selected_course = td_courses[0]
+                    self._option_overrides.pop("dryLevel", None)
+
+        course_name, _, cinfo = self._resolve_target_course_info(fallback_default=True)
+        if cinfo:
+            fn = self._course_func_entry(cinfo, option_key)
+            selectable = [str(x) for x in (fn.get("selectable") or [])] if fn else []
+            if not selectable:
+                allowed_courses = self._allowed_courses_for_option(option_key)
+                hint = (
+                    f"; adjustable on {', '.join(allowed_courses)}"
+                    if allowed_courses
+                    else ""
+                )
+                raise InvalidDeviceStatus(
+                    f"{course_name or 'Selected cycle'} does not allow changing {friendly_label}{hint}"
+                )
+            if raw_val not in selectable:
+                rev_map = {rk: lbl for lbl, rk in opt_map.items()}
+                allowed_labels = [rev_map[rk] for rk in selectable if rk in rev_map]
+                raise InvalidDeviceStatus(
+                    f"{course_name or 'Selected cycle'} allows {friendly_label}: {', '.join(allowed_labels)}"
+                )
+
+        self._option_overrides[option_key] = raw_val
+
+    async def set_switch_option(
+        self, option_key: str, turn_on: bool, friendly_label: str = "Option"
+    ) -> None:
+        """Stage a pre-start boolean enum option (freshCare / wrinkleCare)."""
+        if not await self._refresh_before_guard(lambda: self.select_course_enabled):
+            raise InvalidDeviceStatus(
+                f"{friendly_label} can only be changed before starting when Remote Start is on at the machine"
+            )
+        key = self.getkey(option_key)
+        val_options = self.model_info.value(key).options
+        suffix = "_ON" if turn_on else "_OFF"
+        raw_val = next((rk for rk in val_options if rk.endswith(suffix)), None)
+        if not raw_val:
+            raise ValueError(f"Unsupported {friendly_label} state: {turn_on}")
+
+        course_name, _, cinfo = self._resolve_target_course_info(fallback_default=True)
+        if cinfo:
+            fn = self._course_func_entry(cinfo, option_key)
+            selectable = [str(x) for x in (fn.get("selectable") or [])] if fn else []
+            if not selectable or raw_val not in selectable:
+                raise InvalidDeviceStatus(
+                    f"{course_name or 'Selected cycle'} does not support changing {friendly_label}"
+                )
+
+        self._option_overrides[option_key] = raw_val
+
+    def _apply_staged_options_to_dict(self, course_info: dict, ret_data: dict) -> None:
+        """Apply valid staged pre-start option overrides onto a ThinQ2 payload dict."""
+        if not self._option_overrides or not course_info:
+            return
+        for func_key in course_info.get("function", []):
+            ckey = func_key.get("value")
+            selectable = [str(x) for x in (func_key.get("selectable") or [])]
+            if (
+                ckey
+                and ckey in self._option_overrides
+                and self._option_overrides[ckey] in selectable
+            ):
+                chosen = self._option_overrides[ckey]
+                ret_data[ckey] = chosen
+                if ckey == "timeDry" and "moreLessTime" in ret_data:
+                    tail = chosen.rsplit("_", 1)[-1]
+                    if tail.isdigit():
+                        ret_data["moreLessTime"] = int(tail)
+
+    def _collect_vtctrl_staged_options(
+        self, course_info: dict | None
+    ) -> list[dict[str, str]]:
+        """Build vtCtrl ABSOLUTE command items for valid staged pre-start overrides."""
+        if not self._option_overrides or not course_info:
+            return []
+        items: list[dict[str, str]] = []
+        for func_key in course_info.get("function", []):
+            ckey = func_key.get("value")
+            selectable = [str(x) for x in (func_key.get("selectable") or [])]
+            if (
+                ckey
+                and ckey in self._option_overrides
+                and self._option_overrides[ckey] in selectable
+            ):
+                out_key = "reserveTimeMinute" if ckey == "reserveTimeHour" else ckey
+                items.append(
+                    {
+                        "cmd": out_key,
+                        "type": "ABSOLUTE",
+                        "value": str(self._option_overrides[ckey]),
+                    }
+                )
+        return items
 
     @property
     def run_state(self) -> str:
@@ -322,6 +845,40 @@ class WMDevice(Device):
             self._course_keys = {key: self._get_course_key(key) for key in _COURSE_KEYS}
         return self._course_keys[course_type]
 
+    def _get_smartcourse_infos(self) -> dict[str, str]:
+        """Return a dict of downloadable SmartCourse display names to IDs."""
+        if self._smartcourse_infos is not None:
+            return self._smartcourse_infos
+
+        if not self.model_info:
+            self._smartcourse_infos = {}
+            return {}
+        s_course_key = self.get_course_key(CourseType.SMARTCOURSE)
+        if not s_course_key:
+            self._smartcourse_infos = {}
+            return {}
+        smart_courses = self.model_info.reference_values(s_course_key)
+        if not smart_courses:
+            self._smartcourse_infos = {}
+            return {}
+
+        ret_val: dict[str, str] = {}
+        for key, value in smart_courses.items():
+            if not isinstance(value, dict):
+                continue
+            if value.get("downloadEnable") is False:
+                continue
+            if enum_name := value.get("name"):
+                name = self.get_enum_text(enum_name)
+                if name == enum_name or str(name).startswith("@"):
+                    name = value.get("_comment", enum_name)
+            else:
+                name = value.get("_comment", key)
+            ret_val[name] = key
+
+        self._smartcourse_infos = ret_val
+        return ret_val
+
     def _get_course_infos(self) -> dict:
         """Return a dict with available courses."""
         if self._course_infos is not None:
@@ -334,15 +891,30 @@ class WMDevice(Device):
             self._course_infos = {}
             return {}
 
+        dl_ap_id = (
+            self.model_info.config_value("downloadCourseAPId")
+            if self.model_info
+            else None
+        ) or "DOWNLOAD"
+        has_dl_entry = False
         ret_val = {}
         for key, value in course_infos.items():
+            if key == dl_ap_id:
+                has_dl_entry = True
             if enum_name := value.get("name"):
                 name = self.get_enum_text(enum_name)
-                if name == enum_name:
+                if name == enum_name or str(name).startswith("@"):
                     name = value.get("_comment", enum_name)
+            elif key == dl_ap_id:
+                name = self._download_panel_label
             else:
                 name = value.get("_comment", key)
             ret_val[name] = key
+
+        if not has_dl_entry and self._get_smartcourse_infos():
+            dl_label = self._download_panel_label
+            if dl_label not in ret_val:
+                ret_val[dl_label] = _DOWNLOAD_SLOT_SENTINEL
 
         self._course_infos = ret_val
         return ret_val
@@ -399,7 +971,7 @@ class WMDevice(Device):
             elif self.model_info.is_info_v2:
                 ret_data.pop(op_course_key, None)
 
-        for func_key in course_info["function"]:
+        for func_key in course_info.get("function", []):
             ckey = func_key.get("value")
             cdata = func_key.get("default")
             if not ckey or cdata is None:
@@ -418,6 +990,8 @@ class WMDevice(Device):
             if opt_set or (course_set and ckey in ret_data):
                 continue
             ret_data[ckey] = cdata
+
+        self._apply_staged_options_to_dict(course_info, ret_data)
 
         if not course_set:
             ret_data[VT_CTRL_COURSE_INFO] = course_info
@@ -450,6 +1024,12 @@ class WMDevice(Device):
         else:
             def_course_id = str(self.model_info.config_value("defaultCourseId"))
 
+        dl_ap_id = (
+            self.model_info.config_value("downloadCourseAPId")
+            if self.model_info
+            else None
+        ) or "DOWNLOAD"
+
         # Search valid course Info
         if self._selected_course:
             course_id = self._get_course_infos().get(self._selected_course)
@@ -462,12 +1042,33 @@ class WMDevice(Device):
             for course_key in [n_course_key, s_course_key]:
                 if not course_key:
                     continue
-                course_id = str(data.get(course_key))
+                raw_id = str(data.get(course_key))
+                if course_key == n_course_key and raw_id == dl_ap_id and s_course_key:
+                    smart_id = self._current_downloaded_course_id()
+                    if smart_id and (
+                        sc_info := self._get_course_details(s_course_key, smart_id)
+                    ):
+                        course_id = smart_id
+                        course_info = sc_info
+                        course_type = CourseType.SMARTCOURSE
+                        course_set = True
+                        break
+                course_id = raw_id
                 if course_info := self._get_course_details(course_key, course_id):
                     if course_key == s_course_key:
                         course_type = CourseType.SMARTCOURSE
                     course_set = True
                     break
+        elif course_id in (dl_ap_id, _DOWNLOAD_SLOT_SENTINEL) and s_course_key:
+            smart_id = self._current_downloaded_course_id()
+            if smart_id and (
+                sc_info := self._get_course_details(s_course_key, smart_id)
+            ):
+                course_id = smart_id
+                course_info = sc_info
+                course_type = CourseType.SMARTCOURSE
+            elif course_id != _DOWNLOAD_SLOT_SENTINEL:
+                course_info = self._get_course_details(n_course_key, course_id)
         else:
             course_info = self._get_course_details(n_course_key, course_id)
 
@@ -494,7 +1095,7 @@ class WMDevice(Device):
         vt_cmd_data = []
         course_data = self._update_course_info()
         if course_info := course_data.get(VT_CTRL_COURSE_INFO):
-            for func_key in course_info["function"]:
+            for func_key in course_info.get("function", []):
                 ckey = func_key.get("value")
                 defdata = func_key.get("default")
                 cdata = course_data.get(ckey, defdata)
@@ -560,7 +1161,9 @@ class WMDevice(Device):
                 if cmd_key in ["course", "Course", "ApCourse"]:
                     course_data = status_data.get(n_course_key, 0)
                     cmd_data_set[n_course_key] = course_data or "NOT_SELECTED"
-                elif cmd_key in ["smartCourse", "SmartCourse"]:
+                elif cmd_key in ["smartCourse", "SmartCourse"] or (
+                    s_course_key and cmd_key == s_course_key
+                ):
                     if s_course_key:
                         course_data = status_data.get(s_course_key, 0)
                         cmd_data_set[s_course_key] = course_data or "NOT_SELECTED"
@@ -598,11 +1201,68 @@ class WMDevice(Device):
 
         cmd_data_set = {}
         vt_cmd_data = []
-        if self._initial_bit_start and command == "WMStart":
-            if vt_course_data := self._prepare_vtctrl_course_info():
-                vt_cmd_data = vt_course_data
+        if command == "WMStart" and self.model_info.config_value("uniProtocol"):
+            is_paused = (
+                not self._initial_bit_start
+                and self._status is not None
+                and self._status.internal_run_state == self._state_pause
+            )
+            ctrl_val = "RESUME" if is_paused else "START"
+            if self._initial_bit_start and self._selected_course:
+                dl_ap_id = (
+                    self.model_info.config_value("downloadCourseAPId") or "DOWNLOAD"
+                )
+                c_id = self._get_course_infos().get(self._selected_course)
+                if c_id in (dl_ap_id, _DOWNLOAD_SLOT_SENTINEL):
+                    smart_id = self._current_downloaded_course_id()
+                    s_key = self.get_course_key(CourseType.SMARTCOURSE)
+                    sc_info = (
+                        self._get_course_details(s_key, smart_id)
+                        if (s_key and smart_id)
+                        else None
+                    )
+                    vt_cmd_data.append(
+                        {"cmd": "course", "type": "ABSOLUTE", "value": str(dl_ap_id)}
+                    )
+                    if smart_id and sc_info:
+                        vt_cmd_data.append(
+                            {
+                                "cmd": "downloadCourseData",
+                                "type": "ABSOLUTE",
+                                "value": str(smart_id),
+                            }
+                        )
+                        base_c = (
+                            sc_info.get("Course")
+                            or sc_info.get("APCourse")
+                            or self.model_info.config_value("defaultCourse")
+                        )
+                        if base_c:
+                            vt_cmd_data.append(
+                                {
+                                    "cmd": "baseDownloadCourseData",
+                                    "type": "ABSOLUTE",
+                                    "value": str(base_c),
+                                }
+                            )
+                elif c_id:
+                    vt_cmd_data.append(
+                        {"cmd": "course", "type": "ABSOLUTE", "value": str(c_id)}
+                    )
+            if self._initial_bit_start and self._option_overrides:
+                _, _, target_cinfo = self._resolve_target_course_info(
+                    fallback_default=True
+                )
+                vt_cmd_data.extend(self._collect_vtctrl_staged_options(target_cinfo))
+            vt_cmd_data.append(
+                {"cmd": "wmControl", "type": "ABSOLUTE", "value": ctrl_val}
+            )
+        else:
+            if self._initial_bit_start and command == "WMStart":
+                if vt_course_data := self._prepare_vtctrl_course_info():
+                    vt_cmd_data = vt_course_data
 
-        vt_cmd_data.append(VT_CTRL_CMD[command])
+            vt_cmd_data.append(VT_CTRL_CMD[command])
 
         ctrl_target = None if not self._sub_device else self._sub_device.upper()
         for cmd_key, cmd_val in data_set.items():
@@ -689,31 +1349,300 @@ class WMDevice(Device):
             return True
         return False
 
+    def _clear_starting_state(self) -> None:
+        """Clear post-Start hold tracking."""
+        self._remote_start_pressed = False
+        self._starting_until = 0.0
+        self._starting_polls_seen = 0
+
+    def _clear_staged_picks(self) -> None:
+        """Clear staged pre-start course and option selections."""
+        self._selected_course = None
+        if self._option_overrides:
+            self._option_overrides.clear()
+
+    def _refresh_status_features(self) -> None:
+        """Recompute cached WMStatus features in place after starting/staging transitions."""
+        if self._status:
+            self._status._run_state = None
+            self._status._features_updated = False
+            _ = self._status.device_features
+
+    @property
+    def is_starting(self) -> bool:
+        """Return True while holding picks and showing Starting… after Remote Start."""
+        if not self._remote_start_pressed:
+            return False
+        if time.monotonic() >= self._starting_until:
+            self._clear_starting_state()
+            self._refresh_status_features()
+            return False
+        return bool(self._status and self._status.is_on and not self.stand_by)
+
     @property
     def select_course_enabled(self) -> bool:
-        """Return if selecr course is enabled."""
-        enabled = self._initial_bit_start and self.remote_start_enabled
-        if not enabled and self._selected_course:
-            self._selected_course = None
-        return enabled
+        """Return if select course is enabled."""
+        return bool(self._initial_bit_start and self.remote_start_enabled)
+
+    async def _refresh_before_guard(self, check_fn: Callable[[], bool]) -> bool:
+        """Re-poll once before a control guard refuses on stale cached state."""
+        if check_fn():
+            return True
+        if self.is_starting:
+            return False
+        try:
+            await self.poll()
+        except (MonitorRefreshError, MonitorUnavailableError, NotConnectedError):
+            return check_fn()
+        return check_fn()
+
+    @property
+    def course_display_enabled(self) -> bool:
+        """Return True when the appliance is on so active/selected course is visible."""
+        if not self._status:
+            return False
+        return bool(self._status.is_on and not self.stand_by)
+
+    @property
+    def downloaded_course_display_enabled(self) -> bool:
+        """Return True when downloaded course slot can be read or written."""
+        if not (self.has_downloaded_courses and self._status and self.model_info):
+            return False
+        if self.download_course_enabled:
+            return True
+        return bool(self._status.is_on and not self.stand_by)
+
+    @property
+    def download_course_enabled(self) -> bool:
+        """Return True if downloading a SmartCourse into the device slot is allowed."""
+        if not (self.has_downloaded_courses and self._status and self.model_info):
+            return False
+        if self.is_starting:
+            return False
+        child_lock = self._status.device_features.get(WashDeviceFeatures.CHILDLOCK)
+        if child_lock is None:
+            cl_key = "childLock" if self.model_info.is_info_v2 else "ChildLock"
+            child_lock = self._status.lookup_bit(
+                self.getkey(cl_key), sub_key=self._sub_key
+            )
+        if child_lock == StateOptions.ON:
+            return False
+        if not self._status.is_on:
+            return bool(
+                self.model_info.is_info_v2
+                and self.model_info.config_value("powerOffDownload")
+                and not self.stand_by
+            )
+        if self._status.internal_run_state == self._state_power_on_init:
+            return True
+        if self._status.internal_run_state == self._state_pause:
+            return self.model_info.config_value("changeCourseInPause") is not False
+        return False
+
+    async def _send_download_course(self, smart_id: str, course_info: dict) -> None:
+        """Send ThinQ2 download command (vtCtrl on uniProtocol, else WMDownload)."""
+        if not self.model_info or not self.model_info.is_info_v2:
+            return
+
+        if self.model_info.config_value("uniProtocol"):
+            cmd = self.model_info.get_control_cmd("vtCtrl", "vtCtrl")
+            if not cmd:
+                raise ValueError("vtCtrl command definition not available")
+            data_set = cmd.pop("data", None) or {}
+            dl_ap_id = self.model_info.config_value("downloadCourseAPId") or "DOWNLOAD"
+            base_course = (
+                course_info.get("Course")
+                or course_info.get("APCourse")
+                or self.model_info.config_value("defaultCourse")
+            )
+            vt_cmd_data = [
+                {
+                    "cmd": "downloadCourseData",
+                    "type": "ABSOLUTE",
+                    "value": str(smart_id),
+                },
+                {"cmd": "course", "type": "ABSOLUTE", "value": str(dl_ap_id)},
+            ]
+            if base_course:
+                vt_cmd_data.append(
+                    {
+                        "cmd": "baseDownloadCourseData",
+                        "type": "ABSOLUTE",
+                        "value": str(base_course),
+                    }
+                )
+            for func_key in course_info.get("function", []):
+                ckey = func_key.get("value")
+                defdata = func_key.get("default")
+                selectable = [str(x) for x in (func_key.get("selectable") or [])]
+                if (
+                    ckey in self._option_overrides
+                    and self._option_overrides[ckey] in selectable
+                ):
+                    defdata = self._option_overrides[ckey]
+                if not ckey or defdata is None:
+                    continue
+                out_key = "reserveTimeMinute" if ckey == "reserveTimeHour" else ckey
+                vt_cmd_data.append(
+                    {"cmd": out_key, "type": "ABSOLUTE", "value": str(defdata)}
+                )
+
+            ctrl_target = None if not self._sub_device else self._sub_device.upper()
+            cmd_data_set = {}
+            for cmd_key, cmd_val in data_set.items():
+                if cmd_key == "ctrlTarget":
+                    cmd_data_set[cmd_key] = [ctrl_target] if ctrl_target else cmd_val
+                elif cmd_key == "reqDevType":
+                    cmd_data_set[cmd_key] = "APP"
+                elif cmd_key == "vtData":
+                    vt_data = {}
+                    for dt_key in cmd_val.keys():
+                        vt_data[ctrl_target or dt_key] = vt_cmd_data
+                    cmd_data_set[cmd_key] = vt_data
+                else:
+                    cmd_data_set[cmd_key] = cmd_val
+
+            full_cmd = {
+                **cmd,
+                "dataKey": None,
+                "dataValue": None,
+                "dataSetList": cmd_data_set,
+                "dataGetList": None,
+            }
+            await self._set_control(full_cmd)
+            return
+
+        dl_cmd_name = self._getcmdkey("WMDownload")
+        cmd = self.model_info.get_control_cmd(dl_cmd_name, dl_cmd_name)
+        if not cmd:
+            raise ValueError(f"{dl_cmd_name} command definition not available")
+        data_set = cmd.pop("data", None) or {}
+        tmpl_wd = data_set.get(WM_ROOT_DATA, {})
+
+        n_course_key = self.get_course_key(CourseType.COURSE)
+        s_course_key = self.get_course_key(CourseType.SMARTCOURSE)
+        op_course_key = self.get_course_key(CourseType.OPCOURSE)
+
+        payload: dict = {}
+        base_course = (
+            course_info.get("Course") or course_info.get("APCourse") or "NOT_SELECTED"
+        )
+        if n_course_key:
+            payload[n_course_key] = base_course
+        if s_course_key:
+            payload[s_course_key] = smart_id
+        if op_course_key and "OpCourse" in course_info:
+            payload[op_course_key] = course_info["OpCourse"]
+
+        for func_key in course_info.get("function", []):
+            ckey = func_key.get("value")
+            defdata = func_key.get("default")
+            selectable = [str(x) for x in (func_key.get("selectable") or [])]
+            if (
+                ckey in self._option_overrides
+                and self._option_overrides[ckey] in selectable
+            ):
+                defdata = self._option_overrides[ckey]
+            if ckey and defdata is not None:
+                payload[ckey] = defdata
+
+        if not self._sub_key:
+            payload[_COURSE_TYPE] = course_info.get(_COURSE_TYPE, "SmartCourse")
+
+        for tmpl_k, tmpl_v in tmpl_wd.items():
+            if tmpl_k in _DOWNLOAD_SKIP_KEYS:
+                continue
+            if tmpl_k not in payload:
+                payload[tmpl_k] = tmpl_v
+
+        if "reserveTimeHour" in payload or "reserveTimeMinute" in payload:
+            payload["reserveTimeHour"] = 0
+            payload["reserveTimeMinute"] = 0
+
+        prefix = f"{self._sub_key.upper()}_" if self._sub_key else ""
+        payload[self.getkey("initialBit")] = f"{prefix}INITIAL_BIT_OFF"
+        rs_key = self.getkey("remoteStart")
+        cur_rs = (
+            self._status.as_dict.get(rs_key) if self._status else None
+        ) or tmpl_wd.get(rs_key, f"{prefix}REMOTE_START_OFF")
+        payload[rs_key] = cur_rs
+
+        full_cmd = {
+            **cmd,
+            "dataKey": None,
+            "dataValue": None,
+            "dataSetList": {WM_ROOT_DATA: payload},
+            "dataGetList": None,
+        }
+        await self._set_control(full_cmd)
+
+    async def select_downloaded_course(self, course_name: str) -> None:
+        """Download a SmartCourse into the device's Downloaded slot."""
+        if not await self._refresh_before_guard(
+            lambda: self.download_course_enabled and self.select_course_enabled
+        ):
+            if not self.download_course_enabled:
+                raise InvalidDeviceStatus()
+
+        smart_id = self._get_smartcourse_infos().get(course_name)
+        if not smart_id:
+            raise ValueError(f"Invalid downloaded course: {course_name}")
+        s_course_key = self.get_course_key(CourseType.SMARTCOURSE)
+        course_info = self._get_course_details(s_course_key, smart_id)
+        if not course_info:
+            raise ValueError(f"Downloaded course info not available: {course_name}")
+
+        await self._send_download_course(smart_id, course_info)
+        self._downloaded_course_override = smart_id
+
+        dl_key = self.get_course_key(CourseType.DOWNLOADEDCOURSE) or s_course_key
+        if dl_key:
+            if self._status and isinstance(self._status._data, dict):
+                self._status._data[dl_key] = smart_id
+            if isinstance(self._remote_start_status, dict):
+                self._remote_start_status[dl_key] = smart_id
+
+        if (
+            self.select_course_enabled
+            and self._download_panel_label in self.course_list
+        ):
+            self._selected_course = self._download_panel_label
+            self._prune_overrides_for_course(course_info)
+
+    def _prune_overrides_for_course(self, course_info: dict | None) -> None:
+        """Reset cycle-specific option overrides on course change; keep switch overrides if still selectable."""
+        for k in list(self._option_overrides.keys()):
+            if k not in _OPTION_SWITCH_KEYS:
+                self._option_overrides.pop(k, None)
+                continue
+            fn = self._course_func_entry(course_info, k)
+            selectable = [str(x) for x in (fn.get("selectable") or [])] if fn else []
+            if self._option_overrides[k] not in selectable:
+                self._option_overrides.pop(k, None)
 
     async def select_start_course(self, course_name: str) -> None:
         """Select a secific course for remote start."""
-        if not self.select_course_enabled:
+        if not await self._refresh_before_guard(lambda: self.select_course_enabled):
             raise InvalidDeviceStatus()
 
         if course_name == _CURRENT_COURSE:
             self._selected_course = None
+            self._option_overrides.clear()
             return
         if course_name not in self.course_list:
             raise ValueError(f"Invalid course: {course_name}")
-        self._selected_course = course_name
+        if self._selected_course != course_name:
+            self._selected_course = course_name
+            _, _, cinfo = self._resolve_target_course_info()
+            self._prune_overrides_for_course(cinfo)
 
     async def power_off(self):
         """Power off the device."""
         keys = self._get_cmd_keys(CMD_POWER_OFF)
         await self.set(keys[0], keys[1])
         self._remote_start_status = None
+        self._clear_starting_state()
+        self._clear_staged_picks()
         self._update_status(POWER_STATUS_KEY, self._state_power_off)
 
     async def wake_up(self):
@@ -728,26 +1657,33 @@ class WMDevice(Device):
 
     async def remote_start(self, course_name: str | None = None) -> None:
         """Remote start the device."""
-        if not self.remote_start_enabled:
+        if not await self._refresh_before_guard(lambda: self.remote_start_enabled):
             raise InvalidDeviceStatus()
 
         if course_name and self._initial_bit_start:
-            await self.select_start_course(course_name)
+            if (
+                course_name in self.downloaded_course_list
+                and course_name not in self.course_list
+            ):
+                await self.select_downloaded_course(course_name)
+            else:
+                await self.select_start_course(course_name)
 
         keys = self._get_cmd_keys(CMD_REMOTE_START)
         await self.set(keys[0], keys[1], key=keys[2])
         self._remote_start_pressed = True
+        self._starting_until = time.monotonic() + _STARTING_HOLD_SECONDS
+        self._starting_polls_seen = 0
+        self._refresh_status_features()
 
     async def pause(self):
         """Pause the device."""
-        if not self.pause_enabled:
+        if not await self._refresh_before_guard(lambda: self.pause_enabled):
             raise InvalidDeviceStatus()
 
         keys = self._get_cmd_keys(CMD_PAUSE)
         await self.set(keys[0], keys[1])
-        # this is to keep remote start disabled until next refresh
-        self._remote_start_pressed = True
-        # this is to keep remote start disabled until next refresh
+        self._clear_starting_state()
         self._update_status(POWER_STATUS_KEY, self._state_pause)
 
     async def set(
@@ -767,14 +1703,13 @@ class WMDevice(Device):
         tcl_count = None
         if self._status:
             tcl_count = self._status.tubclean_count
+        self._clear_starting_state()
+        self._clear_staged_picks()
         self._status = WMStatus(self, tcl_count=tcl_count)
         return self._status
 
     def _set_remote_start_opt(self):
         """Save the status to use for remote start."""
-        if self._remote_start_pressed:
-            self._remote_start_pressed = False
-
         if self._power_on_available is None:
             if self.model_info.config_value("powerOnButtonAvailable"):
                 self._power_on_available = True
@@ -804,6 +1739,28 @@ class WMDevice(Device):
         else:
             self._remote_start_status = None
             self._initial_bit_start = False
+
+        is_init_state = (
+            self._status.is_on
+            and not self._stand_by
+            and self._status.internal_run_state == self._state_power_on_init
+        )
+        if self._remote_start_pressed:
+            if (
+                is_init_state
+                and remote_start == StateOptions.ON
+                and self._starting_polls_seen < 1
+                and time.monotonic() < self._starting_until
+            ):
+                self._starting_polls_seen += 1
+            else:
+                self._clear_starting_state()
+                if not (is_init_state and remote_start == StateOptions.ON):
+                    self._clear_staged_picks()
+        elif not (is_init_state and remote_start == StateOptions.ON):
+            self._clear_staged_picks()
+
+        self._refresh_status_features()
 
     def _set_cycle_finishing(self) -> None:
         """Calculate if the cycle is finishing because remain 1 minute."""
@@ -989,18 +1946,63 @@ class WMStatus(DeviceStatus):
     @property
     def current_course(self):
         """Return current course."""
+        if self._device.is_starting and self._device._selected_course:
+            if (
+                self._device._selected_course == self._device._download_panel_label
+                and self._device.downloaded_course
+            ):
+                return self._device.downloaded_course
+            if self._device._selected_course != _CURRENT_COURSE:
+                return self._device._selected_course
         if not (course_key := self._device.get_course_key(CourseType.COURSE)):
             return StateOptions.NONE
+        dl_ap_id = (
+            self._device.model_info.config_value("downloadCourseAPId")
+            if self._device.model_info
+            else None
+        ) or "DOWNLOAD"
+        curr_key = self._get_data_key(course_key)
+        if curr_key and self._data.get(curr_key) == dl_ap_id:
+            smart = self.current_smartcourse
+            if smart and smart != StateOptions.NONE:
+                return smart
         course = self.lookup_reference(course_key, ref_key="name")
-        return self._device.get_enum_text(course)
+        text = self._device.get_enum_text(course)
+        if text and text != StateOptions.NONE:
+            return text
+        smart = self.current_smartcourse
+        if smart and smart != StateOptions.NONE:
+            return smart
+        return StateOptions.NONE
 
     @property
     def current_smartcourse(self):
-        """Return current smartcourse."""
-        if not (course_key := self._device.get_course_key(CourseType.SMARTCOURSE)):
-            return StateOptions.NONE
-        smart_course = self.lookup_reference(course_key, ref_key="name")
-        return self._device.get_enum_text(smart_course)
+        """Return current active smartcourse."""
+        s_key = self._device.get_course_key(CourseType.SMARTCOURSE)
+        dl_key = self._device.get_course_key(CourseType.DOWNLOADEDCOURSE)
+        c_key = self._device.get_course_key(CourseType.COURSE)
+        dl_ap_id = (
+            self._device.model_info.config_value("downloadCourseAPId")
+            if self._device.model_info
+            else None
+        ) or "DOWNLOAD"
+        curr_c_key = self._get_data_key(c_key) if c_key else None
+        is_dl_slot_selected = bool(
+            curr_c_key and self._data.get(curr_c_key) == dl_ap_id
+        )
+        if s_key and s_key != dl_key:
+            smart_course = self.lookup_reference(s_key, ref_key="name")
+            text = self._device.get_enum_text(smart_course)
+            if text and text != StateOptions.NONE:
+                return text
+        if is_dl_slot_selected:
+            for key in (s_key, dl_key):
+                if key:
+                    smart_course = self.lookup_reference(key, ref_key="name")
+                    text = self._device.get_enum_text(smart_course)
+                    if text and text != StateOptions.NONE:
+                        return text
+        return StateOptions.NONE
 
     def _get_time_info(self, keys: list[str]):
         """Return time info for specific key."""
@@ -1049,6 +2051,10 @@ class WMStatus(DeviceStatus):
     @property
     def run_state(self):
         """Return current run state."""
+        if self._device.is_starting:
+            return self._update_feature(
+                WashDeviceFeatures.RUN_STATE, _STARTING_RUN_STATE, False
+            )
         run_state = self._get_run_state()
         if STATE_WM_POWER_OFF in run_state:
             run_state = StateOptions.NONE
@@ -1089,6 +2095,10 @@ class WMStatus(DeviceStatus):
         keys = self._getkeys(["SpinSpeed", "spin"])
         if not (key := self.get_model_info_key(keys)):
             return None
+        if self._device.is_starting and (
+            staged := self._device.get_option_value("spin")
+        ):
+            return self._update_feature(WashDeviceFeatures.SPINSPEED, staged, False)
         spin_speed = self.lookup_enum(key)
         if not spin_speed:
             spin_speed = StateOptions.NONE
@@ -1102,6 +2112,10 @@ class WMStatus(DeviceStatus):
             return None
         if self.key_exist("temp") and self.is_dryer:
             return None
+        if self._device.is_starting and (
+            staged := self._device.get_option_value("temp")
+        ):
+            return self._update_feature(WashDeviceFeatures.WATERTEMP, staged, False)
         water_temp = self.lookup_enum(key)
         if not water_temp:
             water_temp = StateOptions.NONE
@@ -1124,6 +2138,10 @@ class WMStatus(DeviceStatus):
         keys = self._getkeys(["DryLevel", "dryLevel"])
         if not (key := self.get_model_info_key(keys)):
             return None
+        if self._device.is_starting and (
+            staged := self._device.get_option_value("dryLevel")
+        ):
+            return self._update_feature(WashDeviceFeatures.DRYLEVEL, staged, False)
         dry_level = self.lookup_enum(key)
         if not dry_level:
             dry_level = StateOptions.NONE
@@ -1137,6 +2155,10 @@ class WMStatus(DeviceStatus):
             return None
         if self.key_exist("temp") and not self.is_dryer:
             return None
+        if self._device.is_starting and (
+            staged := self._device.get_option_value("temp")
+        ):
+            return self._update_feature(WashDeviceFeatures.TEMPCONTROL, staged, False)
         temp_control = self.lookup_enum(key)
         if not temp_control:
             temp_control = StateOptions.NONE

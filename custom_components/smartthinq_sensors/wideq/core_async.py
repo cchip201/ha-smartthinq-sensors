@@ -459,7 +459,9 @@ class CoreAsync:
                 raise exc.APIError("-1", out)
 
             try:
-                return self._manage_lge_result(out, True, user_number)
+                return self._manage_lge_result(
+                    out, True, user_number, request_client_id=client_id
+                )
             except exc.UseOfficialAPIError:
                 if attempt == 0 and access_token and user_number and "/service/" in url:
                     _LOGGER.info(
@@ -514,7 +516,9 @@ class CoreAsync:
             _LOGGER.debug("lgedm2_post after: %s", out)
 
             try:
-                return self._manage_lge_result(out, is_api_v2, user_number)
+                return self._manage_lge_result(
+                    out, is_api_v2, user_number, request_client_id=client_id
+                )
             except exc.UseOfficialAPIError:
                 if (
                     is_api_v2
@@ -534,7 +538,12 @@ class CoreAsync:
         raise RuntimeError("unreachable")
 
     def _manage_lge_result(
-        self, result: dict, is_api_v2=False, user_number: str | None = None
+        self,
+        result: dict,
+        is_api_v2=False,
+        user_number: str | None = None,
+        *,
+        request_client_id: str | None = None,
     ) -> dict:
         """Manage the result from a get or a post to lge server."""
 
@@ -548,7 +557,12 @@ class CoreAsync:
                             raise exc.FailedRequestError(
                                 "ThinQ APIv2 control request rejected", code
                             )
-                        self._registered_client_id = None
+                        # Another request may already have registered a newer ID.
+                        if (
+                            request_client_id is not None
+                            and self._registered_client_id == request_client_id
+                        ):
+                            self._registered_client_id = None
                     message = raw_msg or "ThinQ APIv2 error"
                     if code in API2_ERRORS:
                         raise API2_ERRORS[code](message)

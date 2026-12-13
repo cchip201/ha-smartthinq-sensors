@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from custom_components.smartthinq_sensors.wideq import core_exceptions as exc
@@ -43,6 +45,54 @@ class _FakeSession:
 
     async def close(self):
         return None
+
+
+class _DelayedResp(_FakeResp):
+    def __init__(self, payload: dict, release: asyncio.Event):
+        super().__init__(payload, status=400)
+        self._release = release
+
+    async def json(self):
+        await self._release.wait()
+        return await super().json()
+
+
+class _ConcurrentSession(_FakeSession):
+    def __init__(self, rejection_code: str):
+        super().__init__([])
+        self._rejection_code = rejection_code
+        self._attempts: dict[str, int] = {}
+        self.second_started = asyncio.Event()
+        self.first_finished = asyncio.Event()
+
+    def _request(self, method, url, headers, data=None):
+        self.calls.append((method, url, dict(headers or {}), data))
+        if url.endswith("/service/users/client"):
+            return _FakeResp({"resultCode": "0000", "result": ""})
+
+        device_id = url.split("/devices/", 1)[1].split("/", 1)[0]
+        attempt = self._attempts.get(device_id, 0) + 1
+        self._attempts[device_id] = attempt
+        if attempt == 1:
+            if device_id == "first":
+                release = self.second_started
+            else:
+                self.second_started.set()
+                release = self.first_finished
+            return _DelayedResp(
+                {
+                    "resultCode": self._rejection_code,
+                    "result": "Please consider using the official API.",
+                },
+                release,
+            )
+        return _FakeResp({"resultCode": "0000", "result": {"device": device_id}})
+
+    def get(self, url, headers=None, **kwargs):
+        return self._request("GET", url, headers)
+
+    def post(self, url, json=None, headers=None, **kwargs):
+        return self._request("POST", url, headers, json)
 
 
 async def test_gateway_info_skips_client_registration():
@@ -211,3 +261,110 @@ async def test_dict_9006_raises_failed_request_without_burning_client_id():
         )
     assert callbacks == []
     assert len(sess.calls) == 2
+
+
+@pytest.mark.parametrize("rejection_code", ["9006", "9012"])
+@pytest.mark.parametrize(
+    ("first_method", "second_method"),
+    [("GET", "GET"), ("GET", "POST"), ("POST", "GET"), ("POST", "POST")],
+)
+async def test_late_rejection_reuses_client_registered_by_another_request(
+    rejection_code, first_method, second_method
+):
+    """An old response must not invalidate a newer, successfully registered ID."""
+    sess = _ConcurrentSession(rejection_code)
+    callbacks: list[str] = []
+    core = CoreAsync(
+        "FR",
+        "fr-FR",
+        session=sess,
+        client_id="saved-cid",
+        update_clientid_callback=callbacks.append,
+    )
+
+    async def request(method, device_id):
+        url = f"https://lg.example/v1/service/devices/{device_id}"
+        if method == "GET":
+            return await core.thinq2_get(
+                url, access_token="test-token", user_number="test-user"
+            )
+        return await core.lgedm2_post(
+            f"{url}/control-sync",
+            data={"ctrlKey": "vtCtrl", "command": "Set"},
+            access_token="test-token",
+            user_number="test-user",
+            is_api_v2=True,
+        )
+
+    first = asyncio.create_task(request(first_method, "first"))
+    second = asyncio.create_task(request(second_method, "second"))
+    try:
+        assert await asyncio.wait_for(first, 2) == {"device": "first"}
+        # Both requests used the saved ID. Release the second rejection only
+        # after the first request has registered a fresh ID and completed.
+        sess.first_finished.set()
+        assert await asyncio.wait_for(second, 2) == {"device": "second"}
+    finally:
+        sess.first_finished.set()
+        for task in (first, second):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+
+    registrations = [c for c in sess.calls if c[1].endswith("/service/users/client")]
+    requests = [c for c in sess.calls if not c[1].endswith("/service/users/client")]
+    assert len(registrations) == 2
+    assert len(callbacks) == 1
+    fresh_id = callbacks[0]
+    assert fresh_id != "saved-cid"
+    assert [c[2]["x-client-id"] for c in requests] == [
+        "saved-cid",
+        "saved-cid",
+        fresh_id,
+        fresh_id,
+    ]
+
+
+@pytest.mark.parametrize("rejection_code", ["9006", "9012"])
+@pytest.mark.parametrize("method", ["GET", "POST"])
+async def test_exhausted_recovery_registers_again_before_next_request(
+    rejection_code, method
+):
+    """A rejection of the current ID is still invalidated, with a bounded retry."""
+    rejection = {
+        "resultCode": rejection_code,
+        "result": "Please consider using the official API.",
+    }
+    sess = _FakeSession(
+        [
+            lambda *a: _FakeResp({"resultCode": "0000", "result": ""}),
+            lambda *a: _FakeResp(rejection, status=400),
+            lambda *a: _FakeResp({"resultCode": "0000", "result": ""}),
+            lambda *a: _FakeResp(rejection, status=400),
+            lambda *a: _FakeResp({"resultCode": "0000", "result": ""}),
+            lambda *a: _FakeResp({"resultCode": "0000", "result": {"probe": "ok"}}),
+        ]
+    )
+    core = CoreAsync("FR", "fr-FR", session=sess, client_id="saved-cid")
+    url = "https://lg.example/v1/service/devices/test-device"
+    with pytest.raises(exc.UseOfficialAPIError):
+        if method == "GET":
+            await core.thinq2_get(
+                url, access_token="test-token", user_number="test-user"
+            )
+        else:
+            await core.lgedm2_post(
+                f"{url}/control-sync",
+                data={"ctrlKey": "vtCtrl", "command": "Set"},
+                access_token="test-token",
+                user_number="test-user",
+                is_api_v2=True,
+            )
+    assert len(sess.calls) == 4
+
+    result = await core.thinq2_get(
+        url, access_token="test-token", user_number="test-user"
+    )
+    assert result == {"probe": "ok"}
+    assert len(sess.calls) == 6
+    assert sess.calls[-2][1].endswith("/service/users/client")

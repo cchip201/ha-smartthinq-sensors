@@ -21,8 +21,8 @@ What it adds over upstream:
 
 Add it as a custom repository:
 
-- **Home Assistant 2026.11 and newer** (Marketplace): open **Settings** > **Marketplace** > **Add from link**, enter `https://github.com/cchip201/ha-smartthinq-sensors`, select **Add** (pick the type **Integration** if it asks), then install **SmartThinQ LGE Sensors** and restart Home Assistant.
-- **Home Assistant 2026.10 and older** (HACS): open HACS, then the three-dot menu > **Custom repositories**, enter `https://github.com/cchip201/ha-smartthinq-sensors`, type **Integration**, select **Add**, then download **SmartThinQ LGE Sensors** and restart Home Assistant.
+- **Home Assistant 2026.12 and newer** (Marketplace): open **Settings** > **Marketplace** > **Add from link**, enter `https://github.com/cchip201/ha-smartthinq-sensors`, select **Add** (pick the type **Integration** if it asks), then install **SmartThinQ LGE Sensors** and restart Home Assistant.
+- **Home Assistant 2026.11 and older**: this release asks for Home Assistant 2026.12.0 or newer (`hacs.json`), so keep v0.43.0-cmcore.6 there, the last release for these versions.
 
 This fork and upstream install into the same folder (`custom_components/smartthinq_sensors`), so use one of them, not both. Report problems with this fork in its [issues](https://github.com/cchip201/ha-smartthinq-sensors/issues).
 
